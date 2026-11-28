@@ -172,3 +172,47 @@ retry:
 	wq.head = 0
 	wq.tail = 0
 }
+
+// resize rebuilds the ring buffer to the given size while keeping the FIFO
+// order of the queued workers. It returns the workers that no longer fit into
+// the resized queue, which are the most recently enqueued ones, so that the
+// caller can retire them. The returned workers are never touched here, keeping
+// this method free of any potentially blocking channel operation.
+func (wq *loopQueue) resize(size int) []worker {
+	n := wq.len()
+	if n == 0 {
+		wq.items = make([]worker, size)
+		wq.size = size
+		wq.head = 0
+		wq.tail = 0
+		wq.isFull = false
+		return nil
+	}
+
+	keep := n
+	var redundant []worker
+	if size < n {
+		keep = size
+		redundant = make([]worker, 0, n-size)
+	}
+
+	items := make([]worker, size)
+	// detach() walks the ring from head to tail, hence the workers are
+	// consumed in the exact FIFO order they would be retrieved in.
+	for i := 0; i < n; i++ {
+		w := wq.detach()
+		if i < keep {
+			items[i] = w
+		} else {
+			redundant = append(redundant, w)
+		}
+	}
+
+	wq.items = items
+	wq.size = size
+	wq.head = 0
+	wq.tail = keep % size
+	wq.isFull = keep == size
+
+	return redundant
+}

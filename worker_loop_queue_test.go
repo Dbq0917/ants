@@ -207,3 +207,59 @@ func TestRetrieveExpiry(t *testing.T) {
 
 	require.EqualValues(t, expirew, workers3, "expired workers aren't right")
 }
+
+func TestLoopQueueResize(t *testing.T) {
+	// Build a rotated ring queue so that head is not 0: insert 8 then detach 3.
+	q := newWorkerLoopQueue(8)
+	workers := make([]worker, 8)
+	for i := range workers {
+		workers[i] = &goWorker{lastUsed: time.Now().UnixNano()}
+		require.NoError(t, q.insert(workers[i]))
+	}
+	for i := 0; i < 3; i++ {
+		require.Equal(t, workers[i], q.detach())
+	}
+	require.EqualValues(t, 5, q.len())
+
+	// Scale up: all five idle workers must survive and keep their FIFO order.
+	redundant := q.resize(16)
+	require.Nil(t, redundant)
+	require.EqualValues(t, 5, q.len())
+	require.EqualValues(t, 16, q.size)
+	for i := 3; i < 8; i++ {
+		require.Equal(t, workers[i], q.detach(), "FIFO order must be preserved after scale up")
+	}
+	require.True(t, q.isEmpty())
+
+	// Refill the rotated queue again for the scale-down case.
+	for i := range workers {
+		require.NoError(t, q.insert(workers[i]))
+	}
+	for i := 0; i < 3; i++ {
+		q.detach()
+	}
+	require.EqualValues(t, 5, q.len())
+
+	// Scale down from 5 idle workers to 3: the two newest ones are returned,
+	// while the three oldest remain retrievable in FIFO order.
+	redundant = q.resize(3)
+	require.Len(t, redundant, 2)
+	require.Equal(t, workers[6], redundant[0])
+	require.Equal(t, workers[7], redundant[1])
+	require.EqualValues(t, 3, q.len())
+	require.EqualValues(t, 3, q.size)
+	require.True(t, q.isFull)
+	for i := 3; i < 6; i++ {
+		require.Equal(t, workers[i], q.detach(), "FIFO order must be preserved after scale down")
+	}
+	require.True(t, q.isEmpty())
+
+	// Resizing an empty queue must keep it usable at the new size.
+	empty := newWorkerLoopQueue(4)
+	require.Nil(t, empty.resize(2))
+	require.EqualValues(t, 2, empty.size)
+	require.True(t, empty.isEmpty())
+	w := &goWorker{}
+	require.NoError(t, empty.insert(w))
+	require.Equal(t, w, empty.detach())
+}

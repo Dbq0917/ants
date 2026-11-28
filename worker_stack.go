@@ -101,3 +101,9 @@ func (ws *workerStack) reset() {
 	}
 	ws.items = ws.items[:0]
 }
+
+// resize is a no-op for the dynamically growing stack, which is only used by
+// the non-pre-allocation pools whose capacity is tuned directly.
+func (ws *workerStack) resize(_ int) []worker {
+	return nil
+}

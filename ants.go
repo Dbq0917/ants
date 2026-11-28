@@ -359,13 +359,37 @@ func (p *poolCommon) Cap() int {
 	return int(atomic.LoadInt32(&p.capacity))
 }
 
-// Tune changes the capacity of this pool, note that it is noneffective to the infinite or pre-allocation pool.
+// Tune changes the capacity of this pool, note that it is noneffective to the infinite pool.
+//
+// For a pre-allocation pool the idle workers live in a fixed-size ring queue,
+// so Tune also resizes that queue: scaling up reallocates and rearranges it so
+// the workers spawned after the expansion can be recycled instead of being
+// forced to exit, while scaling down retires the surplus idle workers but keeps
+// the workers that are still running tasks. The FIFO retrieval order is
+// preserved and the potentially blocking retirement of surplus workers is done
+// outside the pool lock.
 func (p *poolCommon) Tune(size int) {
 	capacity := p.Cap()
-	if capacity == -1 || size <= 0 || size == capacity || p.options.PreAlloc {
+	if capacity == -1 || size <= 0 || size == capacity {
 		return
 	}
+
+	var redundant []worker
+	if p.options.PreAlloc {
+		// The ring queue rearrangement only moves worker pointers, therefore it
+		// never blocks; the surplus workers are collected here and finished after
+		// the lock is released.
+		p.lock.Lock()
+		redundant = p.workers.resize(size)
+		p.lock.Unlock()
+	}
+
 	atomic.StoreInt32(&p.capacity, int32(size))
+
+	for _, w := range redundant {
+		w.finish()
+	}
+
 	if size > capacity {
 		if size-capacity == 1 {
 			p.cond.Signal()

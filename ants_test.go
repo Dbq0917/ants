@@ -1305,6 +1305,101 @@ func TestPoolTuneScaleUp(t *testing.T) {
 	pfg.Release()
 }
 
+// TestPreAllocPoolTune makes sure Tune takes effect on a pre-allocation pool:
+// the fixed-size ring queue is resized, surplus idle workers are retired while
+// running ones are kept, and workers created after an expansion are recycled
+// instead of being forced to exit.
+func TestPreAllocPoolTune(t *testing.T) {
+	// A task that reports when it has started and blocks until a gate is released.
+	runBlocking := func(gate chan struct{}, started *sync.WaitGroup) func() {
+		return func() {
+			started.Done()
+			<-gate
+		}
+	}
+
+	// ---- Pool ----
+	p, err := ants.NewPool(8, ants.WithPreAlloc(true), ants.WithDisablePurge(true))
+	require.NoError(t, err)
+
+	gate := make(chan struct{})
+	var started sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		started.Add(1)
+		require.NoError(t, p.Submit(runBlocking(gate, &started)))
+	}
+	started.Wait()
+	require.EqualValues(t, 8, p.Running())
+
+	// Shrink while every worker is busy: the running workers are kept untouched.
+	p.Tune(2)
+	require.EqualValues(t, 2, p.Cap())
+	require.EqualValues(t, 8, p.Running())
+	close(gate)
+	// The surplus workers exit once their task finishes; the pool never keeps more
+	// than the new capacity (the exact resident count is asserted at the queue level).
+	require.Eventually(t, func() bool { return p.Running() <= 2 }, 3*time.Second, 10*time.Millisecond)
+
+	// Expand back to 32: tasks beyond the previous capacity must now run concurrently,
+	// proving the resized ring queue recycles workers instead of forcing them to exit.
+	p.Tune(32)
+	require.EqualValues(t, 32, p.Cap())
+	gate2 := make(chan struct{})
+	var started2 sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		started2.Add(1)
+		require.NoError(t, p.Submit(runBlocking(gate2, &started2)))
+	}
+	started2.Wait()
+	require.EqualValues(t, 32, p.Running())
+	close(gate2)
+	require.Eventually(t, func() bool { return p.Running() == 32 }, 3*time.Second, 10*time.Millisecond)
+	p.Release()
+
+	// ---- PoolWithFunc ----
+	gateFn := make(chan struct{})
+	// The gate is passed per invocation so that the second wave can block on a new one.
+	pf, err := ants.NewPoolWithFunc(8, func(a any) { <-a.(chan struct{}) }, ants.WithPreAlloc(true), ants.WithDisablePurge(true))
+	require.NoError(t, err)
+	for i := 0; i < 8; i++ {
+		require.NoError(t, pf.Invoke(gateFn))
+	}
+	require.Eventually(t, func() bool { return pf.Running() == 8 }, 3*time.Second, 10*time.Millisecond)
+	pf.Tune(2)
+	require.EqualValues(t, 8, pf.Running())
+	close(gateFn)
+	require.Eventually(t, func() bool { return pf.Running() <= 2 }, 3*time.Second, 10*time.Millisecond)
+	pf.Tune(8)
+	gateFn2 := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		require.NoError(t, pf.Invoke(gateFn2))
+	}
+	require.Eventually(t, func() bool { return pf.Running() == 8 }, 3*time.Second, 10*time.Millisecond)
+	close(gateFn2)
+	pf.Release()
+
+	// ---- PoolWithFuncGeneric ----
+	gateG := make(chan struct{})
+	pfg, err := ants.NewPoolWithFuncGeneric(8, func(g chan struct{}) { <-g }, ants.WithPreAlloc(true), ants.WithDisablePurge(true))
+	require.NoError(t, err)
+	for i := 0; i < 8; i++ {
+		require.NoError(t, pfg.Invoke(gateG))
+	}
+	require.Eventually(t, func() bool { return pfg.Running() == 8 }, 3*time.Second, 10*time.Millisecond)
+	pfg.Tune(2)
+	require.EqualValues(t, 8, pfg.Running())
+	close(gateG)
+	require.Eventually(t, func() bool { return pfg.Running() <= 2 }, 3*time.Second, 10*time.Millisecond)
+	pfg.Tune(8)
+	gateG2 := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		require.NoError(t, pfg.Invoke(gateG2))
+	}
+	require.Eventually(t, func() bool { return pfg.Running() == 8 }, 3*time.Second, 10*time.Millisecond)
+	close(gateG2)
+	pfg.Release()
+}
+
 func TestReleaseTimeout(t *testing.T) {
 	p, err := ants.NewPool(10)
 	require.NoError(t, err)

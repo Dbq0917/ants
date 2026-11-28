@@ -45,6 +45,7 @@ type workerQueue interface {
 	insert(worker) error
 	detach() worker
 	refresh(duration time.Duration) []worker // clean up the stale workers and return them
+	resize(size int) []worker                // resize the queue and return the workers that no longer fit
 	reset()
 }
 
